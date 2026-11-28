@@ -17,6 +17,7 @@ JSON=$(jq -n --arg path "$VOICE_PATH" '{path: $path}')
 RESPONSE=$(curl -s --max-time 30 \
   -X POST \
   -H "Content-Type: application/json" \
+  -H @"${BRIDGE_IPC_HEADER_FILE:-$HOME/.config/telegram-claude-bridge/ipc-header}" \
   -d "$JSON" \
   "$SEND_VOICE_URL" 2>/dev/null) || {
   echo "Error: Failed to connect to bridge IPC server" >&2

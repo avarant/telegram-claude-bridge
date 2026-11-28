@@ -11,7 +11,7 @@ Responses stream live, token by token, into a Telegram rich-message draft (`send
 - **Interactive permissions** — Tool use requires approval via inline buttons with four options:
   - **Allow** — Allow once
   - **Session** — Auto-allow this tool for the rest of the session
-  - **Always** — Permanently allow (writes to `claude-settings.json`)
+  - **Always** — Permanently allow (writes to `~/.config/telegram-claude-bridge/permissions.json`; not available for Bash/Write/Edit/Agent, which fall back to Session)
   - **Deny** — Block the tool call
 - **Plan mode support** — `ExitPlanMode` always prompts for review regardless of auto-allow rules
 - **Image support** — Send photos to Claude (downloaded and passed as file paths) and receive images back (Claude's markdown images sent as Telegram photos)

@@ -563,6 +563,14 @@ bot.on("message:text", async (ctx) => {
 // --- Handle inline keyboard callbacks (permission decisions + AskUserQuestion) ---
 bot.on("callback_query:data", async (ctx) => {
   const data = ctx.callbackQuery.data;
+  // Buttons only ever appear in allowed chats, but check anyway: if the bot is
+  // ever added to a group, other members must not be able to approve tools.
+  const cbChatId = ctx.callbackQuery.message?.chat.id;
+  if (cbChatId === undefined || !isAllowed(cbChatId)) {
+    console.log("[bot] ignoring callback from unauthorized chat", cbChatId);
+    await ctx.answerCallbackQuery().catch(() => {});
+    return;
+  }
   console.log("[bot] callback_query received:", data);
 
   // --- AskUserQuestion callbacks ---
@@ -587,12 +595,14 @@ bot.on("callback_query:data", async (ctx) => {
   if (!data.startsWith("perm:")) return;
 
   const parts = data.split(":");
-  const decision = parts[1] as PermissionDecision;
+  const requested = parts[1] as PermissionDecision;
   const requestId = parts.slice(2).join(":");
-  console.log("[bot] permission decision:", decision, "requestId:", requestId);
+  console.log("[bot] permission decision:", requested, "requestId:", requestId);
 
-  const resolved = permissionHandler.resolvePermission(requestId, decision);
+  // May come back downgraded ("Always" on Bash etc. becomes "Session")
+  const resolved = permissionHandler.resolvePermission(requestId, requested);
   console.log("[bot] resolvePermission result:", resolved);
+  const decision = resolved ?? requested;
 
   const labels: Record<PermissionDecision, string> = {
     allow: "Allowed",
@@ -667,8 +677,9 @@ async function main() {
 
   // Register inject message handler for cron jobs / external triggers
   permissionHandler.setInjectMessageHandler(async (text, chatId?) => {
-    const targetChatId = chatId || [...ALLOWED_CHAT_IDS][0];
+    const targetChatId = chatId ? String(chatId) : [...ALLOWED_CHAT_IDS][0];
     if (!targetChatId) throw new Error("No allowed chat ID configured");
+    if (!ALLOWED_CHAT_IDS.has(targetChatId)) throw new Error("Chat ID is not in ALLOWED_CHAT_IDS");
     const numChatId = parseInt(targetChatId, 10);
     console.log(`[bot] injected message to chat ${numChatId}: ${text.slice(0, 80)}...`);
     handleClaudeInteraction(targetChatId, numChatId, text);

@@ -82,10 +82,15 @@ export class ClaudeProcess extends EventEmitter {
         env: {
           ...Object.fromEntries(
             Object.entries(process.env).filter(
-              ([k]) => !k.startsWith("CLAUDE") || k === "CLAUDE_API_KEY"
+              ([k]) =>
+                // The bot token would let any tool call (or prompt injection)
+                // read and send as the bot, so Claude never sees it.
+                k !== "TELEGRAM_BOT_TOKEN" &&
+                (!k.startsWith("CLAUDE") || k === "CLAUDE_API_KEY")
             )
           ),
           TELEGRAM_BRIDGE: "1",
+          PERMISSION_PORT: process.env.PERMISSION_PORT || "19275",
         },
       }
     );

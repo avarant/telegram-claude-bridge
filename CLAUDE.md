@@ -31,7 +31,8 @@ Telegram ←→ Grammy Bot (index.ts)
 - `src/permission-handler.ts` — HTTP IPC server on localhost:19275 for permission request/response flow
 - `src/permission-hook.sh` — Shell script called by Claude's PreToolUse hook, forwards to IPC server
 - `claude-settings.json` — Passed via `--settings` flag, configures PreToolUse hooks (not permissions)
-- `~/.claude/settings.local.json` — Stores persistent always-allow permission rules (written by "Always" button)
+- `src/ipc-security.ts` — IPC token, Host check, bridge-only always-allow rules (see Security)
+- `~/.config/telegram-claude-bridge/permissions.json` — Persistent always-allow rules (written by "Always" button)
 
 ### Key Technical Details
 
@@ -41,7 +42,7 @@ Telegram ←→ Grammy Bot (index.ts)
 - **Final delivery**: when the `result` arrives the reply is sent with `sendRichMessage` (Markdown, 32k-char limit; `splitMarkdown` splits longer replies and re-opens code fences). A chunk Telegram rejects falls back to the old `markdown.ts` HTML path.
 - **Stop button**: drafts are sent with `can_stop`/`keep_on_stop`. Tapping it delivers a `stopped_message_generation` update; if that chat's Claude is busy the bot runs `stopChat()`. This is the only way to interrupt (the `/stop` command was removed). `stopChat()` first denies outstanding permission prompts (`PermissionHandler.denyAllPending()`), otherwise a tool call blocked on the hook would hold the turn open until the 120s hook timeout. It then sends the stream-json control request `{"type":"control_request","request_id":"<uuid>","request":{"subtype":"interrupt"}}`; the turn ends with a `result` of subtype `error_during_execution`, the process stays alive, and the bridge sends the partial reply followed by "Stopped." It must not take the per-chat lock (the turn holds it).
 - **Concurrency**: Message handler runs Claude interaction in background (not awaited) so Grammy can process permission button callbacks concurrently. Per-chat lock serializes messages.
-- **Env filtering**: All `CLAUDE*` env vars (except `CLAUDE_API_KEY`) are stripped from subprocess to avoid "nested session" error
+- **Env filtering**: All `CLAUDE*` env vars (except `CLAUDE_API_KEY`) are stripped from subprocess to avoid "nested session" error. `TELEGRAM_BOT_TOKEN` is stripped too, so tool calls never see it.
 
 ## Images
 
@@ -93,7 +94,7 @@ The bridge exposes a `/send-message` HTTP endpoint on the IPC server (localhost:
 
 **Example** (one-shot curl):
 ```bash
-curl -s localhost:19275/send-message \
+curl -s localhost:19275/send-message -H @$HOME/.config/telegram-claude-bridge/ipc-header \
   -H 'Content-Type: application/json' \
   -d '{"text": "say hi to Mher"}'
 ```
@@ -107,7 +108,7 @@ Description=<description>
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/curl -s localhost:19275/send-message -H "Content-Type: application/json" -d '{"text": "<your prompt>"}'
+ExecStart=/usr/bin/curl -s localhost:19275/send-message -H @%h/.config/telegram-claude-bridge/ipc-header -H "Content-Type: application/json" -d '{"text": "<your prompt>"}'
 ```
 
 2. Create a timer file at `~/.config/systemd/user/<name>.timer`:
@@ -148,3 +149,11 @@ The bridge can run as a systemd user service for auto-start on login and auto-re
 ## Known Issues
 
 - **Sensitive file edits blocked in headless mode** — The bridge runs `claude -p` (headless). Claude Code has an internal sensitive file gate (for `.zshrc`, `.bashrc`, `.env`, etc.) that is separate from PreToolUse hooks. Even when the hook returns "allow" (user tapped Allow on Telegram), Claude Code's internal check auto-denies because there's no terminal UI to show the second confirmation prompt. This does NOT happen in interactive terminal Claude Code. Workaround: use Python or Bash to edit sensitive files directly (bypasses Claude Code's Edit/Write tools). May be a Claude Code bug worth filing.
+
+## Security
+
+- **IPC auth**: every request to the localhost IPC server (port 19275) must send `X-Bridge-Token`. The token is created on first start in `~/.config/telegram-claude-bridge/ipc-token`, next to a ready-made header file `ipc-header` (both 600, dir 700). Send it with `curl -H @~/.config/telegram-claude-bridge/ipc-header` so the token never appears in argv / `ps`. Requests whose `Host` is not `127.0.0.1:19275` or `localhost:19275` are rejected (DNS rebinding), as are bodies over 4 MB. This blocks web pages (CSRF) and other local users from injecting prompts.
+- **Bridge-only permission rules**: "Always allow" rules live in `~/.config/telegram-claude-bridge/permissions.json`, not in `~/.claude/settings.local.json`, so broad rules from interactive Claude use never silently apply to messages arriving by chat.
+- **No "Always" for code-exec tools**: `Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit` and `Agent` can be allowed once or for the session, never permanently. An "Always" on one of them is applied as "Session", and such entries in the permissions file are ignored.
+- **Fails closed**: the hook denies on a missing token, timeout or any IPC error. Hook payloads are not logged (tool input can hold secrets).
+- **Recipient allowlist**: `/send-message` only deliver to allowlisted chat IDs.
