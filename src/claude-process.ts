@@ -38,7 +38,7 @@ export class ClaudeProcess extends EventEmitter {
     return this.interruptRequested;
   }
 
-  spawn(resumeSessionId?: string): void {
+  spawn(resumeSessionId?: string, sessionToken?: string): void {
     if (this.proc) this.kill();
 
     const repoRoot = path.resolve(
@@ -91,6 +91,8 @@ export class ClaudeProcess extends EventEmitter {
           ),
           TELEGRAM_BRIDGE: "1",
           PERMISSION_PORT: process.env.PERMISSION_PORT || "19275",
+          // Binds this process's IPC requests (hook, send-image/voice) to its chat.
+          BRIDGE_SESSION_TOKEN: sessionToken ?? "",
         },
       }
     );

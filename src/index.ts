@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import { autoRetry } from "@grammyjs/auto-retry";
@@ -21,10 +22,6 @@ const PERMISSION_PORT = parseInt(process.env.PERMISSION_PORT || "19275", 10);
 
 // --- State ---
 const claudeProcesses = new Map<string, ClaudeProcess>();
-// Track which chat ID each Claude process belongs to for permission routing
-const permissionChatMap = new Map<string, number>();
-// Active chat ID for incoming permission requests (set before each message)
-let activeChatId: number | null = null;
 // Per-chat message queue to prevent concurrent sends
 const chatLocks = new Map<string, Promise<void>>();
 
@@ -61,49 +58,62 @@ function getOrSpawnClaude(chatId: string, resumeSessionId?: string): ClaudeProce
   cp = new ClaudeProcess();
   claudeProcesses.set(chatId, cp);
 
+  // Each process gets its own token so its IPC requests route to this chat only.
+  const sessionToken = randomUUID();
+  permissionHandler.registerSession(sessionToken, Number(chatId));
+
   cp.on("exit", () => {
+    permissionHandler.unregisterSession(sessionToken);
     const sid = cp!.getSessionId();
     if (sid) lastSessionIds.set(chatId, sid);
     console.log(`[bot] Claude process for chat ${chatId} exited (session: ${sid})`);
   });
 
-  cp.spawn(resumeSessionId);
+  cp.spawn(resumeSessionId, sessionToken);
   return cp;
+}
+
+// Telegram's message limit is 4096; keep headroom for the header.
+const PROMPT_INLINE_LIMIT = 3500;
+
+/** Render tool input for the prompt, in full (no truncation). */
+function formatToolInput(toolInput: unknown): string {
+  if (typeof toolInput !== "object" || toolInput === null) return String(toolInput);
+  return Object.entries(toolInput)
+    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`)
+    .join("\n");
+}
+
+/** Make bidi-override and zero-width characters visible so they cannot hide text. */
+function escapeInvisible(s: string): string {
+  return s.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
 // --- Permission Handler ---
 const permissionHandler = new PermissionHandler(
   PERMISSION_PORT,
   async (request: PermissionRequest) => {
-    // Use the active chat ID for this permission request
-    const chatId = activeChatId;
-    permissionChatMap.set(request.id, chatId!);
-    if (!chatId) {
-      console.error("[bot] No active chat for permission request", request.id);
-      return;
-    }
+    // Route to the chat whose Claude process asked (bound by session token).
+    const chatId = request.chatId;
 
-    let inputLines: string;
-    if (typeof request.toolInput === "object" && request.toolInput !== null) {
-      inputLines = Object.entries(request.toolInput)
-        .map(([key, value]) => {
-          let valStr: string;
-          if (typeof value === "string") {
-            valStr = value.length > 300 ? value.slice(0, 300) + "…" : value;
-          } else {
-            valStr = JSON.stringify(value);
-          }
-          return `${key}: ${valStr}`;
-        })
-        .join("\n");
+    // Show the COMPLETE input: an approval authorizes exactly what was shown.
+    const fullInput = escapeInvisible(formatToolInput(request.toolInput));
+    const header = `Permission Request\n\nTool: ${request.toolName}\n\n`;
+    let text: string;
+    if (header.length + fullInput.length <= PROMPT_INLINE_LIMIT) {
+      text = header + fullInput;
     } else {
-      inputLines = String(request.toolInput);
+      // Too long for one message: attach the whole input as a file, before the
+      // buttons. If this send fails, the request errors out and the hook denies.
+      const fileName = `${request.toolName.replace(/[^A-Za-z0-9_-]/g, "_")}-input.txt`;
+      await bot.api.sendDocument(chatId, new InputFile(Buffer.from(fullInput, "utf-8"), fileName), {
+        caption: `Full input for the ${request.toolName} request below (${fullInput.length} chars).`,
+      });
+      text =
+        header +
+        `The input is ${fullInput.length} characters, too long to show here. ` +
+        `It is in the attached file ${fileName} above. Allow, Session and Always approve exactly that content.`;
     }
-
-    const truncatedInput =
-      inputLines.length > 2000 ? inputLines.slice(0, 2000) + "\n..." : inputLines;
-
-    const text = `Permission Request\n\nTool: ${request.toolName}\n\n${truncatedInput}`;
 
     const keyboard = new InlineKeyboard()
       .text("Allow", `perm:allow:${request.id}`)
@@ -393,8 +403,6 @@ async function handleClaudeInteraction(
   images?: Array<{ base64: string; mediaType: string }>,
 ): Promise<void> {
   withChatLock(chatId, async () => {
-    activeChatId = numChatId;
-    permissionHandler.setActiveChatId(numChatId);
     try {
       const claude = getOrSpawnClaude(chatId);
       claude.sendMessage(text, images);
@@ -418,9 +426,6 @@ async function handleClaudeInteraction(
     } catch (err) {
       console.error("[bot] Error in Claude interaction:", err);
       await bot.api.sendMessage(numChatId, "Error processing message.").catch(() => {});
-    } finally {
-      activeChatId = null;
-      permissionHandler.setActiveChatId(null);
     }
   });
 }
@@ -600,7 +605,8 @@ bot.on("callback_query:data", async (ctx) => {
   console.log("[bot] permission decision:", requested, "requestId:", requestId);
 
   // May come back downgraded ("Always" on Bash etc. becomes "Session")
-  const resolved = permissionHandler.resolvePermission(requestId, requested);
+  // Only the chat the prompt was sent to can resolve it (null otherwise).
+  const resolved = permissionHandler.resolvePermission(requestId, requested, cbChatId);
   console.log("[bot] resolvePermission result:", resolved);
   const decision = resolved ?? requested;
 
@@ -641,26 +647,19 @@ bot.catch((err) => {
 async function main() {
   await permissionHandler.start();
 
-  // Register image sending handler — uses the active chat ID
-  permissionHandler.setSendImageHandler(async (imagePath, caption) => {
-    if (!activeChatId) {
-      console.error("[bot] No active chat for image send");
-      return;
-    }
-    await bot.api.sendPhoto(activeChatId, new InputFile(imagePath), {
+  // Image/voice go to the chat bound to the requesting Claude process.
+  permissionHandler.setSendImageHandler(async (chatId, imagePath, caption) => {
+    if (!isAllowed(chatId)) throw new Error("Session chat is not in ALLOWED_CHAT_IDS");
+    await bot.api.sendPhoto(chatId, new InputFile(imagePath), {
       caption: caption || undefined,
     });
-    console.log("[bot] sent image to chat", activeChatId, ":", imagePath);
+    console.log("[bot] sent image to chat", chatId, ":", imagePath);
   });
 
-  // Register voice sending handler
-  permissionHandler.setSendVoiceHandler(async (voicePath) => {
-    if (!activeChatId) {
-      console.error("[bot] No active chat for voice send");
-      return;
-    }
-    await bot.api.sendVoice(activeChatId, new InputFile(voicePath));
-    console.log("[bot] sent voice to chat", activeChatId, ":", voicePath);
+  permissionHandler.setSendVoiceHandler(async (chatId, voicePath) => {
+    if (!isAllowed(chatId)) throw new Error("Session chat is not in ALLOWED_CHAT_IDS");
+    await bot.api.sendVoice(chatId, new InputFile(voicePath));
+    console.log("[bot] sent voice to chat", chatId, ":", voicePath);
   });
 
   // Register message sending/editing handlers for AskUserQuestion

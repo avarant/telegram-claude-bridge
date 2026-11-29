@@ -22,6 +22,7 @@ RESPONSE=$(curl -sf --max-time "$TIMEOUT" \
   -X POST \
   -H "Content-Type: application/json" \
   -H @"$HEADER_FILE" \
+  -H @<(printf 'X-Bridge-Session: %s\n' "${BRIDGE_SESSION_TOKEN:-}") \
   --data-binary @- \
   "$PERMISSION_URL" 2>/dev/null) || deny "Timeout or connection error"
 

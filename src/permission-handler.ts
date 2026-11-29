@@ -15,7 +15,12 @@ export interface PermissionRequest {
   toolName: string;
   toolInput: unknown;
   rawBody: string;
+  /** Chat whose Claude process made the request (from its session token). */
+  chatId: number;
 }
+
+/** Header carrying the per-Claude-process session token (see registerSession). */
+export const SESSION_HEADER = "x-bridge-session";
 
 export type PermissionDecision = "allow" | "allowSession" | "alwaysAllow" | "deny";
 
@@ -30,11 +35,13 @@ type SendPermissionPrompt = (
 ) => Promise<void>;
 
 export type SendImageHandler = (
+  chatId: number,
   imagePath: string,
   caption?: string
 ) => Promise<void>;
 
 export type SendVoiceHandler = (
+  chatId: number,
   voicePath: string
 ) => Promise<void>;
 
@@ -95,6 +102,9 @@ export class PermissionHandler {
   private timeoutMs = 120_000;
   private sessionRules = new Set<string>();
   private ipcToken: string;
+  // Per-Claude-process session token -> the chat that process belongs to.
+  // Requests are routed by this binding, never by "whichever chat is active".
+  private sessions = new Map<string, number>();
 
   // AskUserQuestion state
   private askSessions = new Map<number, AskSession>(); // shortId -> session
@@ -158,6 +168,21 @@ export class PermissionHandler {
     this.editMsg = handler;
   }
 
+  /** Bind a Claude process's session token to its chat. */
+  registerSession(token: string, chatId: number): void {
+    this.sessions.set(token, chatId);
+  }
+
+  unregisterSession(token: string): void {
+    this.sessions.delete(token);
+  }
+
+  /** Chat bound to the request's session token, or undefined if unbound. */
+  private chatForRequest(req: http.IncomingMessage): number | undefined {
+    const token = req.headers[SESSION_HEADER];
+    return typeof token === "string" ? this.sessions.get(token) : undefined;
+  }
+
   // Tools that should always prompt the user regardless of rules
   // (e.g. ExitPlanMode requires reviewing the plan each time)
   private static ALWAYS_PROMPT = new Set(["ExitPlanMode"]);
@@ -193,10 +218,25 @@ export class PermissionHandler {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): void {
+    const chatId = this.chatForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
       try {
+        // Fail closed: a request we cannot attribute to a bridge-spawned Claude
+        // process gets no prompt, no auto-allow, and no routing guess.
+        if (chatId === undefined) {
+          console.log("[permission] denied unbound request (no valid session token)");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: "Request is not bound to a bridge Claude session",
+            },
+          }));
+          return;
+        }
         const parsed = JSON.parse(body);
         const id = uuidv4();
 
@@ -232,6 +272,7 @@ export class PermissionHandler {
           toolName,
           toolInput,
           rawBody: body,
+          chatId,
         };
         console.log("[permission] new request id:", id, "tool:", toolName);
 
@@ -315,12 +356,7 @@ export class PermissionHandler {
       return;
     }
 
-    const chatId = (await this.getActiveChatId());
-    if (!chatId) {
-      console.error("[ask] no active chat ID");
-      await this.sendPrompt(_request);
-      return;
-    }
+    const chatId = _request.chatId;
 
     const shortId = ++this.askShortIdCounter;
     const session: AskSession = {
@@ -339,16 +375,6 @@ export class PermissionHandler {
     this.askByChat.set(chatId, session);
 
     await this.sendCurrentQuestion(session);
-  }
-
-  private activeChatIdRef: number | null = null;
-
-  setActiveChatId(chatId: number | null): void {
-    this.activeChatIdRef = chatId;
-  }
-
-  private async getActiveChatId(): Promise<number | null> {
-    return this.activeChatIdRef;
   }
 
   private formatQuestion(q: AskQuestion): string {
@@ -532,6 +558,7 @@ export class PermissionHandler {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): void {
+    const chatId = this.chatForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
@@ -547,7 +574,12 @@ export class PermissionHandler {
           res.end(JSON.stringify({ error: "No image handler registered" }));
           return;
         }
-        await this.sendImage(imagePath, caption);
+        if (chatId === undefined) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Not bound to a bridge Claude session; nothing was sent" }));
+          return;
+        }
+        await this.sendImage(chatId, imagePath, caption);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
@@ -562,6 +594,7 @@ export class PermissionHandler {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): void {
+    const chatId = this.chatForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
@@ -577,7 +610,12 @@ export class PermissionHandler {
           res.end(JSON.stringify({ error: "No voice handler registered" }));
           return;
         }
-        await this.sendVoice(voicePath);
+        if (chatId === undefined) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Not bound to a bridge Claude session; nothing was sent" }));
+          return;
+        }
+        await this.sendVoice(chatId, voicePath);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
@@ -641,11 +679,16 @@ export class PermissionHandler {
   /**
    * Resolve a pending prompt. Returns the decision actually applied ("Always"
    * on a NEVER_ALWAYS tool is downgraded to "Session"), or null if the request
-   * was unknown or already handled.
+   * was unknown, already handled, or answered from a chat it was not sent to.
    */
-  resolvePermission(id: string, requested: PermissionDecision): PermissionDecision | null {
+  resolvePermission(id: string, requested: PermissionDecision, fromChatId?: number): PermissionDecision | null {
     const pending = this.pending.get(id);
     if (!pending) return null;
+    // Only the chat the prompt was sent to may answer it.
+    if (fromChatId !== undefined && fromChatId !== pending.request.chatId) {
+      console.log(`[permission] ignoring decision for ${id} from chat ${fromChatId} (prompt belongs to ${pending.request.chatId})`);
+      return null;
+    }
     clearTimeout(pending.timer);
     this.pending.delete(id);
 

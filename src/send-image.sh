@@ -19,6 +19,7 @@ RESPONSE=$(curl -s --max-time 30 \
   -X POST \
   -H "Content-Type: application/json" \
   -H @"${BRIDGE_IPC_HEADER_FILE:-$HOME/.config/telegram-claude-bridge/ipc-header}" \
+  -H @<(printf 'X-Bridge-Session: %s\n' "${BRIDGE_SESSION_TOKEN:-}") \
   -d "$JSON" \
   "$SEND_IMAGE_URL" 2>/dev/null) || {
   echo "Error: Failed to connect to bridge IPC server" >&2
